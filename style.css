@@ -16,22 +16,61 @@
   }
 }
 * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
-body { font-family:var(--font); background:var(--bg); color:var(--text); min-height:100vh; }
+/* Le document ne défile jamais : tous les défilements restent internes à l'app.
+   Cette structure évite les décalages du viewport et le rebond de Safari iOS. */
+html, body {
+  width:100%;
+  height:100%;
+  overflow:hidden;
+  overscroll-behavior:none;
+}
+body {
+  position:fixed;
+  inset:0;
+  height:100%;
+  height:100dvh;
+  min-height:0;
+  font-family:var(--font);
+  background:var(--bg);
+  color:var(--text);
+  touch-action:pan-y;
+}
+:root {
+  --nav-safe-bottom:max(6px, env(safe-area-inset-bottom, 0px));
+}
+/* Même si WebKit renvoie temporairement 0, garder les libellés au-dessus
+   de l'indicateur d'accueil dans la PWA installée sur iPhone. */
+@media (display-mode:standalone) and (pointer:coarse) {
+  :root { --nav-safe-bottom:max(34px, env(safe-area-inset-bottom, 0px)); }
+}
 .hidden { display:none !important; }
 
 /* AUTH */
-.auth-screen { min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); padding:24px; }
-.auth-content { text-align:center; max-width:320px; }
+.auth-screen { height:100%; min-height:0; overflow-y:auto; overscroll-behavior:contain; display:flex; background:var(--bg); padding:24px; }
+.auth-content { margin:auto; text-align:center; max-width:320px; }
 .auth-logo { font-size:64px; margin-bottom:16px; }
 .auth-title { font-size:28px; font-weight:700; margin-bottom:8px; }
 .auth-sub { font-size:15px; color:var(--text2); margin-bottom:32px; line-height:1.5; }
 .btn-login { display:flex; align-items:center; gap:10px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 24px; font-size:15px; font-weight:500; cursor:pointer; color:var(--text); width:100%; justify-content:center; font-family:var(--font); }
 
 /* APP */
-.app { max-width:430px; margin:0 auto; min-height:100vh; background:var(--bg); }
+/* Trois zones : en-tête, écran défilant, barre de navigation.
+   La barre est dans le flux du conteneur, et non position:fixed. */
+.app {
+  display:flex;
+  flex-direction:column;
+  width:100%;
+  max-width:430px;
+  height:100%;
+  min-height:0;
+  margin:0 auto;
+  background:var(--bg);
+  overflow:hidden;
+  overscroll-behavior:none;
+}
 
 /* HEADER */
-.header { background:var(--card); border-bottom:.5px solid var(--border); padding:12px 16px; padding-top:max(12px,env(safe-area-inset-top)); display:flex; align-items:center; justify-content:space-between; position:sticky; top:0; z-index:10; }
+.header { background:var(--card); border-bottom:.5px solid var(--border); padding:12px 16px; padding-top:max(12px,env(safe-area-inset-top)); display:flex; align-items:center; justify-content:space-between; position:relative; flex:0 0 auto; z-index:20; }
 .header-nav { display:flex; align-items:center; gap:8px; }
 .header-title { font-size:17px; font-weight:700; line-height:1.2; }
 .header-sub { font-size:11px; color:var(--text2); margin-top:1px; }
@@ -41,13 +80,25 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); min-hei
 .icon-btn:active { background:var(--border); }
 
 /* NAV */
-.nav { display:flex; background:var(--card); border-bottom:.5px solid var(--border); position:sticky; top:57px; z-index:9; }
+.nav { display:flex; background:var(--card); }
 .nav-btn { flex:1; padding:9px 4px 7px; font-size:10px; color:var(--text2); border:none; background:transparent; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:2px; border-bottom:2px solid transparent; font-family:var(--font); }
 .nav-btn i { font-size:19px; }
 .nav-btn.active { color:var(--green); border-bottom-color:var(--green); }
 
 /* SCREENS */
-.screen { display:none; padding:16px; padding-bottom:100px; }
+.screen {
+  display:none;
+  min-width:0;
+  min-height:0;
+  max-width:100%;
+  flex:1 1 0;
+  overflow-x:hidden;
+  overflow-y:auto;
+  overscroll-behavior:none;
+  -webkit-overflow-scrolling:touch;
+  touch-action:pan-y;
+  padding:16px 16px 32px;
+}
 .screen.active { display:block; }
 .section-title { font-size:12px; font-weight:600; color:var(--text2); text-transform:uppercase; letter-spacing:.06em; margin:16px 0 8px; }
 .section-title:first-child { margin-top:4px; }
@@ -227,7 +278,7 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); min-hei
 /* MODALS */
 .modal-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.5); z-index:100; align-items:flex-end; justify-content:center; }
 .modal-overlay.open { display:flex; }
-.modal { background:var(--card); border-radius:20px 20px 0 0; width:100%; max-width:430px; padding:16px 20px; padding-bottom:max(28px,env(safe-area-inset-bottom)); max-height:92vh; overflow-y:auto; }
+.modal { background:var(--card); border-radius:20px 20px 0 0; width:100%; max-width:430px; padding:16px 20px; padding-bottom:max(28px,env(safe-area-inset-bottom)); max-height:92vh; max-height:92dvh; overflow-y:auto; overscroll-behavior:contain; }
 .modal-handle { width:36px; height:4px; background:var(--border); border-radius:2px; margin:0 auto 16px; }
 .modal-title { font-size:17px; font-weight:700; margin-bottom:16px; }
 .settings-section-title { font-size:12px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:.06em; margin-bottom:12px; }
@@ -257,7 +308,7 @@ input:focus, select:focus { outline:none; border-color:var(--green); }
 .submit-error { background:var(--red-light); color:var(--red); border-radius:8px; padding:10px 12px; font-size:13px; margin-bottom:10px; }
 
 /* TOAST */
-.toast { position:fixed; bottom:max(90px,calc(env(safe-area-inset-bottom)+80px)); left:50%; transform:translateX(-50%); background:#1C1C1E; color:white; padding:12px 20px; border-radius:50px; font-size:14px; font-weight:500; z-index:200; white-space:nowrap; box-shadow:0 4px 20px rgba(0,0,0,.3); animation:slideUp .2s ease; }
+.toast { position:fixed; bottom:calc(80px + var(--nav-safe-bottom)); left:50%; transform:translateX(-50%); background:#1C1C1E; color:white; padding:12px 20px; border-radius:50px; font-size:14px; font-weight:500; z-index:200; white-space:nowrap; box-shadow:0 4px 20px rgba(0,0,0,.3); animation:slideUp .2s ease; }
 @keyframes slideUp { from{opacity:0;transform:translateX(-50%) translateY(10px)} to{opacity:1;transform:translateX(-50%) translateY(0)} }
 
 
@@ -284,14 +335,6 @@ input:focus, select:focus { outline:none; border-color:var(--green); }
 /* ============================================================
    MOBILE BOTTOM NAV — refonte navigation
    ============================================================ */
-.app {
-  padding-bottom: calc(82px + env(safe-area-inset-bottom));
-}
-
-.header {
-  z-index: 20;
-}
-
 .header-actions {
   display: flex;
   align-items: center;
@@ -306,20 +349,13 @@ input:focus, select:focus { outline:none; border-color:var(--green); }
   font-size: 21px;
 }
 
-.screen {
-  padding-bottom: 24px;
-}
-
 .nav.bottom-nav {
-  position: fixed;
-  left: 50%;
-  right: auto;
-  top: auto;
-  bottom: 0;
-  transform: translateX(-50%);
-  width: min(100%, 430px);
-  height: calc(66px + env(safe-area-inset-bottom));
-  padding: 6px 8px env(safe-area-inset-bottom);
+  position: relative;
+  flex: 0 0 auto;
+  width: 100%;
+  height: calc(66px + var(--nav-safe-bottom));
+  padding: 6px 8px var(--nav-safe-bottom);
+  overflow: visible;
   display: grid;
   grid-template-columns: 1fr 1fr 72px 1fr 1fr;
   align-items: end;
@@ -403,47 +439,6 @@ input:focus, select:focus { outline:none; border-color:var(--green); }
   .nav.bottom-nav { background: var(--card); }
 }
 
-
-/* Verrouillage du viewport iOS : scroll vertical uniquement */
-html, body {
-  width: 100%;
-  max-width: 100%;
-  overflow-x: hidden;
-  overscroll-behavior-x: none;
-}
-
-body {
-  position: relative;
-  touch-action: pan-y;
-}
-
-.app {
-  width: 100%;
-  max-width: 430px;
-  overflow-x: clip;
-  overscroll-behavior-x: none;
-  touch-action: pan-y;
-}
-
-.screen,
-.header {
-  max-width: 100%;
-}
-
-/* La barre reste ancrée au viewport, même pendant le rubber-band iOS */
-.nav.bottom-nav {
-  position: fixed;
-  left: 0;
-  right: 0;
-  margin-left: auto;
-  margin-right: auto;
-  transform: none;
-  width: 100%;
-  max-width: 430px;
-  bottom: 0;
-  padding-bottom: max(env(safe-area-inset-bottom), 6px);
-  height: calc(66px + max(env(safe-area-inset-bottom), 6px));
-}
 
 /* Sélecteur d'exercice, intégré à la navigation existante. */
 .header-period { display:flex; align-items:center; gap:6px; white-space:nowrap; }
