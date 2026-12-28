@@ -38,7 +38,7 @@ const REDIRECT_URI =
 const SCOPES =
 'openid email https://www.googleapis.com/auth/spreadsheets';
 const MONTHS = ['Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Aout','Septembre','Octobre','Novembre','Décembre'];
-const APP_VERSION = '2026.12.28-v26.0';
+const APP_VERSION = '2026.12.28-v26.1';
 const DATA_SCHEMA_VERSION = 'budget-sheet-multi-year-v2';
 let USER_MODE =
   localStorage.getItem('force_user_mode') || 'TOI';
@@ -392,6 +392,8 @@ function updateMonthNav() {
 }
 function clearPeriodDisplay() {
   txActionMap = {};
+  const activeScreen=document.querySelector('.screen.active');
+  if(activeScreen)activeScreen.scrollTop=0;
   for (const id of ['perso-today','perso-eom','perso-jour','joint-today','joint-eom','joint-jour','epargne-val','rep-y','rep-e']) {
     const el = document.getElementById(id); if(el) el.textContent = '—';
   }
@@ -2226,56 +2228,39 @@ document.getElementById('btn-month-next').addEventListener('click',()=>changeMon
 for(const id of ['header-year','input-year']) {const sel=document.getElementById(id);sel.innerHTML=AVAILABLE_YEARS.map(y=>`<option value="${y}">${y}</option>`).join('');}
 document.getElementById('header-year').addEventListener('change',e=>changeYear(e.target.value));
 
-// Swipe gauche/droite pour changer de mois
+// Swipe horizontal : uniquement dans le contenu, sans déplacer le document.
 (function() {
-  let startX = 0;
-  let startY = 0;
-
+  let gesture = null;
   const app = document.getElementById('app');
 
   app.addEventListener('touchstart', e => {
-    startX = e.touches[0].clientX;
-    startY = e.touches[0].clientY;
-  }, { passive: true });
+    gesture=null;
+    const screen=e.target.closest('.screen.active');
+    // La navigation tactile des transactions garde son propre swipe.
+    if(e.touches.length!==1||!screen||screen.id==='screen-transactions'||
+       e.target.closest('button, input, select, textarea, a'))return;
+    gesture={x:e.touches[0].clientX,y:e.touches[0].clientY,axis:null};
+  }, {passive:true});
 
-  // Verrouille les gestes clairement horizontaux : iOS ne doit pas
-  // déplacer physiquement toute la page pendant un changement de mois.
   app.addEventListener('touchmove', e => {
-    if (e.touches.length !== 1) return;
-    const dx = e.touches[0].clientX - startX;
-    const dy = e.touches[0].clientY - startY;
-    if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-      e.preventDefault();
+    if(!gesture)return;
+    if(e.touches.length!==1){gesture=null;return;}
+    const dx=e.touches[0].clientX-gesture.x,dy=e.touches[0].clientY-gesture.y;
+    if(!gesture.axis && Math.max(Math.abs(dx),Math.abs(dy))>10) {
+      gesture.axis=Math.abs(dx)>Math.abs(dy)*1.3?'x':'y';
     }
-  }, { passive: false });
+    if(gesture.axis==='x'&&e.cancelable)e.preventDefault();
+  }, {passive:false});
 
+  app.addEventListener('touchcancel',()=>{gesture=null;},{passive:true});
   app.addEventListener('touchend', e => {
-
-    // Ignorer si un modal est ouvert
-    if (document.getElementById('modal').classList.contains('open')) return;
-    if (document.getElementById('modal-settings').classList.contains('open')) return;
-
-    // ✅ Important :
-    // Dans l'onglet Dépenses, on réserve le swipe aux opérations
-    const activeScreen = document.querySelector('.screen.active');
-
-    if (activeScreen && activeScreen.id === 'screen-transactions') {
-      return;
-    }
-
-    const dx = e.changedTouches[0].clientX - startX;
-    const dy = e.changedTouches[0].clientY - startY;
-
-    // Ignorer si c'est un scroll vertical ou un mouvement trop court
-    if (Math.abs(dy) > Math.abs(dx) || Math.abs(dx) < 60) return;
-
-    if (dx < 0) {
-      changeMonth(+1); // swipe gauche → mois suivant
-    } else {
-      changeMonth(-1); // swipe droit → mois précédent
-    }
-
-  }, { passive: true });
+    const start=gesture;
+    gesture=null;
+    if(!start||start.axis==='y'||hasOpenModal()||!e.changedTouches.length)return;
+    const dx=e.changedTouches[0].clientX-start.x,dy=e.changedTouches[0].clientY-start.y;
+    if(Math.abs(dx)<60||Math.abs(dx)<Math.abs(dy)*1.3)return;
+    changeMonth(dx<0?1:-1);
+  }, {passive:true});
 })();
 
 document.getElementById('modal-settings').addEventListener('click',e=>{if(e.target===document.getElementById('modal-settings'))closeSettings();});

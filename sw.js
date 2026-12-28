@@ -1,6 +1,6 @@
-const CACHE_NAME = 'budget-app-couple-v26.0';
+const CACHE_NAME = 'budget-app-couple-v26.1';
 const APP_SHELL = [
-  './', './index.html', './style.css?v=26.0', './app.js?v=26.0',
+  './', './index.html', './style.css?v=26.1', './app.js?v=26.1',
   './manifest.json', './icon-192.png'
 ];
 self.addEventListener('install', event => {
