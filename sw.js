@@ -1,72 +1,41 @@
-const CACHE_NAME = 'budget-app-couple-cache';
-
+const CACHE_NAME = 'budget-app-couple-v26.0';
 const APP_SHELL = [
-  './',
-  './index.html',
-  './style.css',
-  './app.js',
-  './manifest.json',
-  './icon-192.png'
+  './', './index.html', './style.css?v=26.0', './app.js?v=26.0',
+  './manifest.json', './icon-192.png'
 ];
-
 self.addEventListener('install', event => {
-  self.skipWaiting();
-
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(APP_SHELL))
-  );
+  event.waitUntil(caches.open(CACHE_NAME)
+    .then(cache => cache.addAll(APP_SHELL.map(path => new Request(path, {cache:'reload'}))))
+    .then(() => self.skipWaiting()));
 });
-
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys()
-      .then(keys =>
-        Promise.all(
-          keys
-            .filter(key => key !== CACHE_NAME)
-            .map(key => caches.delete(key))
-        )
-      )
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys.filter(key => key.startsWith('budget-app-couple-') && key !== CACHE_NAME).map(key => caches.delete(key))))
+    .then(() => self.clients.claim()));
 });
-
 self.addEventListener('fetch', event => {
   const request = event.request;
-
-  if (request.method !== 'GET') return;
-
+  if (request.method !== 'GET' || request.headers.has('Authorization')) return;
   const url = new URL(request.url);
-
-  // Toujours réseau d'abord pour l'app principale
-  const isAppFile =
-    request.mode === 'navigate' ||
-    url.pathname.endsWith('/index.html') ||
-    url.pathname.endsWith('/app.js') ||
-    url.pathname.endsWith('/style.css') ||
-    url.pathname.endsWith('/manifest.json');
-
-  if (isAppFile) {
-    event.respondWith(
-      fetch(request)
-        .then(response => {
-          const clone = response.clone();
-
-          caches.open(CACHE_NAME)
-            .then(cache => cache.put(request, clone));
-
-          return response;
-        })
-        .catch(() => caches.match(request))
-    );
-
-    return;
-  }
-
-  // Pour le reste : cache d'abord, réseau ensuite
-  event.respondWith(
-    caches.match(request)
-      .then(cached => cached || fetch(request))
-  );
+  // Ne jamais intercepter ni mettre en cache une réponse Google/OAuth.
+  if (url.origin !== self.location.origin || !url.href.startsWith(self.registration.scope)) return;
+  const relative = url.href.slice(self.registration.scope.length).split('?')[0];
+  const shellFile = ['', 'index.html', 'app.js', 'style.css', 'manifest.json', 'icon-192.png', 'icon-512.png'].includes(relative);
+  if (!shellFile) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    try {
+      const response = await fetch(request, {cache:'no-cache'});
+      if (response.ok) await cache.put(request,response.clone());
+      return response;
+    } catch (error) {
+      const cached=await cache.match(request);
+      if (cached) return cached;
+      if (request.mode === 'navigate') {
+        const page=await cache.match('./index.html');
+        if(page) return page;
+      }
+      throw error;
+    }
+  })());
 });

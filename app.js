@@ -2,14 +2,44 @@
 // CONFIG
 // ============================================================
 const CLIENT_ID = '917136650964-63auvuts9dg4hbtqr2o7pa1171pmmrr2.apps.googleusercontent.com';
-const SPREADSHEET_ID = '1OnFInZoJLwB1PYkzUFiEMnONpgzwXRl7ysf6n3Eue-Q';
+// Un classeur par exercice ; l'accès reste soumis aux droits Google du compte connecté.
+const SPREADSHEETS_BY_YEAR = Object.freeze({
+  2026: '1OnFInZoJLwB1PYkzUFiEMnONpgzwXRl7ysf6n3Eue-Q',
+  2027: '1p53RnZYgkK964mlDli1EOAg-rWGZFn4Z2FD2KJKO0YU'
+});
+const AVAILABLE_YEARS = Object.keys(SPREADSHEETS_BY_YEAR).map(Number).sort((a,b)=>a-b);
+function spreadsheetIdFor(year) {
+  const id = SPREADSHEETS_BY_YEAR[Number(year)];
+  if (!id) throw new Error('Budget ' + year + ' non configuré');
+  return id;
+}
+function periodKey(year, mois) { return `${Number(year)}_${mois}`; }
+function shiftPeriod(year, month, delta) {
+  const d = new Date(Number(year), month + delta, 1);
+  return SPREADSHEETS_BY_YEAR[d.getFullYear()] ? {year:d.getFullYear(), month:d.getMonth(), name:MONTHS[d.getMonth()]} : null;
+}
+function activeBudgetPeriod(now = new Date()) {
+  let year = now.getFullYear(), month = now.getMonth();
+  // Salaire de décembre 2026 reçu le 22 : cycle de janvier 2027.
+  if (year === 2026 && month === 11 && now.getDate() >= 22) { year = 2027; month = 0; }
+  if (year < AVAILABLE_YEARS[0]) {year=AVAILABLE_YEARS[0];month=0;}
+  if (year > AVAILABLE_YEARS[AVAILABLE_YEARS.length-1]) {year=AVAILABLE_YEARS[AVAILABLE_YEARS.length-1];month=11;}
+  return {year, month, name:MONTHS[month]};
+}
+function cacheRead(prefix, year, mois) {
+  try { return JSON.parse(localStorage.getItem(prefix + periodKey(year,mois)) || 'null'); }
+  catch { return null; }
+}
+function cacheWrite(prefix, year, mois, value) {
+  try { localStorage.setItem(prefix + periodKey(year,mois),JSON.stringify(value)); } catch {}
+}
 const REDIRECT_URI =
   'https://tadapouet-coder.github.io/budget-app-couple/';
 const SCOPES =
 'openid email https://www.googleapis.com/auth/spreadsheets';
 const MONTHS = ['Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Aout','Septembre','Octobre','Novembre','Décembre'];
-const APP_VERSION = '2026.09.24-v25.2';
-const DATA_SCHEMA_VERSION = 'budget-sheet-v1';
+const APP_VERSION = '2026.12.28-v26.0';
+const DATA_SCHEMA_VERSION = 'budget-sheet-multi-year-v2';
 let USER_MODE =
   localStorage.getItem('force_user_mode') || 'TOI';
   
@@ -54,6 +84,33 @@ const TABLES = {
 };
 
 
+// Les premiers onglets 2026 ont une structure historique différente.
+function legacyPeriod(year, mois) { return Number(year)===2026 && MONTHS.indexOf(mois)<5; }
+function hasElodieAccount(year, mois) { return Number(year)!==2026 || MONTHS.indexOf(mois)>=6; }
+function rowsRange(mois,year) { return `${mois}!A13:${hasElodieAccount(year,mois)?'AA':'Z'}160`; }
+function tableFor(compte,type,year,mois) {
+  if(compte==='Compte Perso Elodie'&&!hasElodieAccount(year,mois))return null;
+  const table=TABLES[compte]?.[type];
+  if(!table||!legacyPeriod(year,mois))return table||null;
+  const first=MONTHS.indexOf(mois)<2;
+  const bounds = type==='Revenu'?[13,19]:compte==='Épargne'?[22,33]:
+    type==='Charge fixe'?(first?[22,33]:[36,148]):
+    first?[compte==='Compte Joint'?39:36,148]:[22,33];
+  return {...table,firstRow:bounds[0],lastRow:bounds[1]};
+}
+function rowType(compte,rowIndex,year=viewYear,mois=getViewMonthName()) {
+  const row=rowIndex+13;
+  for(const type of Object.keys(TABLES[compte]||{})){
+    const t=tableFor(compte,type,year,mois);
+    if(t&&row>=t.firstRow&&row<=t.lastRow)return type;
+  }
+  return null;
+}
+function assertWritablePeriod(year,mois,compte) {
+  if(legacyPeriod(year,mois))throw new Error('Cet onglet historique est en lecture seule dans l’application. Modifie-le dans Google Sheets.');
+  if(compte==='Compte Perso Elodie'&&!hasElodieAccount(year,mois))throw new Error('Le compte Élodie n’existait pas encore dans cet onglet.');
+}
+
 // ============================================================
 // STATE
 // ============================================================
@@ -61,7 +118,20 @@ let accessToken = null;
 let currentCompteFilter = 'Compte Joint';
 let currentChartCompte = 'Compte Joint';
 let sheetData = {};
-let viewMonth = new Date().getMonth();
+let {year:viewYear, month:viewMonth} = activeBudgetPeriod();
+let navigationBusy = false;
+let loadSequence = 0;
+let chartSequence = 0;
+let annualSequence = 0;
+let settingsPeriod = null;
+function isViewedPeriod(mois, year) { return Number(year) === viewYear && mois === MONTHS[viewMonth]; }
+function viewRows() { return sheetData[periodKey(viewYear, getViewMonthName())]; }
+function hasOpenModal() { return ['modal','modal-settings'].some(id=>document.getElementById(id).classList.contains('open')); }
+function monthProgress(year, month, now=new Date()) {
+  const days = new Date(year, month+1, 0).getDate();
+  const diff = (year-now.getFullYear())*12 + month-now.getMonth();
+  return {days, day:diff<0?days:diff>0?0:now.getDate()};
+}
 let chartInstance = null;
 let txActionMap = {};
 let editingTransaction = null;
@@ -216,9 +286,9 @@ function showApp() {
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('app').classList.remove('hidden');
   applyProfileNames();
-  viewMonth = new Date().getMonth();
+  ({year:viewYear, month:viewMonth} = activeBudgetPeriod());
   updateMonthNav();
-  loadMonth(MONTHS[viewMonth]);
+  loadMonth(MONTHS[viewMonth],viewYear);
   setTimeout(() => {
 
   applyUserTabs();
@@ -261,8 +331,8 @@ function applyProfileNames() {
 // ============================================================
 // API SHEETS
 // ============================================================
-async function sheetsGet(range) {
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(range)}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`;
+async function sheetsGet(range, year = viewYear) {
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values/${encodeURIComponent(range)}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`;
   const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
   if (!resp.ok) {
     if (resp.status===401) { refreshToken(); return null; }
@@ -271,8 +341,8 @@ async function sheetsGet(range) {
   return resp.json();
 }
 
-async function sheetsAppend(range, values) {
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+async function sheetsAppend(range, values, year = viewYear) {
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
   const resp = await fetch(url, {
     method:'POST', headers:{ Authorization:'Bearer '+accessToken, 'Content-Type':'application/json' },
     body: JSON.stringify({ values })
@@ -288,8 +358,8 @@ async function sheetsAppend(range, values) {
 }
 
 
-async function sheetsUpdate(range, values) {
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
+async function sheetsUpdate(range, values, year = viewYear) {
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
   const resp = await fetch(url, {
     method:'PUT',
     headers:{ Authorization:'Bearer '+accessToken, 'Content-Type':'application/json' },
@@ -308,101 +378,93 @@ async function sheetsUpdate(range, values) {
 // NAVIGATION PAR MOIS
 // ============================================================
 function getViewMonthName() { return MONTHS[viewMonth]; }
-function getCurrentMonthName() { return MONTHS[new Date().getMonth()]; }
-function getNextMonthName() { return MONTHS[(new Date().getMonth()+1)%12]; }
-function getPrevMonthName() { return MONTHS[(viewMonth - 1 + 12) % 12]; }
-function getPrevYearMonthName() { return MONTHS[viewMonth]; } // même mois, an-1
-
-
-
-async function updateMonthNav() {
-
-  const name = getViewMonthName();
-  document.getElementById('header-month').textContent = name;
-  document.getElementById('input-mois').value = name;
-
-  // ✅ Gestion mois suivant intelligente
-  const nextMonth = MONTHS[viewMonth + 1];
-
-  if (nextMonth) {
-
-    const exists = await sheetExists(nextMonth);
-
-    const btnNext = document.getElementById('btn-month-next');
-
-    btnNext.style.opacity = exists ? '1' : '0.3';
-    btnNext.style.pointerEvents = exists ? 'auto' : 'none';
-
-  } else {
-
-    // cas décembre (pas de mois après)
-    const btnNext = document.getElementById('btn-month-next');
-
-    btnNext.style.opacity = '0.3';
-    btnNext.style.pointerEvents = 'none';
+function getCurrentMonthName() { return activeBudgetPeriod().name; }
+function getNextMonthName() { return shiftPeriod(viewYear,viewMonth,1)?.name || ''; }
+function updateMonthNav() {
+  document.getElementById('header-month').textContent = getViewMonthName();
+  document.getElementById('header-year').value = String(viewYear);
+  document.getElementById('annuel-title').textContent = `Résumé ${viewYear}`;
+  for (const [id,delta] of [['btn-month-prev',-1],['btn-month-next',1]]) {
+    const btn=document.getElementById(id);
+    btn.disabled = navigationBusy || !shiftPeriod(viewYear,viewMonth,delta);
   }
+  document.getElementById('header-year').disabled = navigationBusy;
 }
-
-
-
-
+function clearPeriodDisplay() {
+  txActionMap = {};
+  for (const id of ['perso-today','perso-eom','perso-jour','joint-today','joint-eom','joint-jour','epargne-val','rep-y','rep-e']) {
+    const el = document.getElementById(id); if(el) el.textContent = '—';
+  }
+  for (const id of ['tx-list','budget-bars','stats-bars']) {
+    const el=document.getElementById(id); if(el) el.innerHTML='<div class="budget-loading">Chargement...</div>';
+  }
+  if (chartInstance) { chartInstance.destroy(); chartInstance=null; }
+  const leg=document.getElementById('chart-legend'); if(leg) leg.textContent='';
+}
+async function navigateToPeriod(year, month) {
+  year=Number(year);
+  if (navigationBusy || hasOpenModal() || !SPREADSHEETS_BY_YEAR[year] || !MONTHS[month]) {updateMonthNav();return false;}
+  if(year===viewYear && month===viewMonth) {updateMonthNav();return true;}
+  navigationBusy=true;
+  updateMonthNav();
+  try {
+    const name=MONTHS[month];
+    if (navigator.onLine && !await sheetExists(name,year)) {showToast(`❌ ${name} ${year} n'est pas encore créé`);return false;}
+    viewYear=year; viewMonth=month;
+    updateMonthNav();
+    clearPeriodDisplay();
+    if(document.getElementById('screen-annuel').classList.contains('active'))document.getElementById('annuel-content').innerHTML='<div class="budget-loading">Chargement...</div>';
+    await loadMonth(name,year);
+    if(document.getElementById('screen-annuel').classList.contains('active')) await loadAnnuel(year);
+    return true;
+  } catch(e) {showToast('❌ '+e.message);return false;}
+  finally {navigationBusy=false;updateMonthNav();}
+}
 async function changeMonth(delta) {
-
-  const n = viewMonth + delta;
-
-  // limite calendrier
-  if (n < 0 || n > 11) return;
-
-  const targetMonth = MONTHS[n];
-
-  // ✅ CHECK AVANT TOUT
-  const exists = await sheetExists(targetMonth);
-
-  if (!exists) {
-    showToast(`❌ ${targetMonth} n'est pas encore créé`);
-    return; // ⛔ STOP → aucune modification
-  }
-
-  // ✅ seulement si OK
-  viewMonth = n;
-
-  await updateMonthNav();   // important : await
-  await loadMonth(targetMonth);
+  const target=shiftPeriod(viewYear,viewMonth,delta);
+  if(target) await navigateToPeriod(target.year,target.month);
 }
-
+async function changeYear(year) {
+  const target=Number(year);
+  const active=activeBudgetPeriod();
+  await navigateToPeriod(target,target===active.year?active.month:target<viewYear?11:viewMonth);
+}
 
 // ============================================================
 // CHARGEMENT
 // ============================================================
-async function loadMonth(mois) {
-  if (!mois) return;
-  document.getElementById('header-sub').textContent = mois + ' · chargement...';
-  // Indicateur offline
-  if (!navigator.onLine) {
-    document.getElementById('header-sub').textContent = mois + ' · hors-ligne';
-    if (sheetData[mois]) {
-      renderTransactions(sheetData[mois]);
-      await renderBudgetBars(sheetData[mois], mois);
-      renderStats(sheetData[mois]);
-      renderChart(mois);
-    }
-    return;
-  }
+async function loadMonth(mois, year = viewYear) {
+  if (!mois || !isViewedPeriod(mois,year)) return;
+  const sequence=++loadSequence;
+  const current=()=>sequence===loadSequence && isViewedPeriod(mois,year);
+  const label=`${mois} ${year}`;
+  document.getElementById('header-sub').textContent = 'Chargement...';
   try {
-    await loadTransactions(mois);
-    await loadSoldes(mois);
-    document.getElementById('header-sub').textContent = mois + ' · à jour';
+    if (!navigator.onLine) throw new Error('Hors-ligne');
+    await loadTransactions(mois,year,sequence);
+    if(!current())return;
+    await loadSoldes(mois,year,sequence);
+    if(current()) document.getElementById('header-sub').textContent = 'À jour';
   } catch(e) {
-    document.getElementById('header-sub').textContent = navigator.onLine ? 'Erreur' : 'Hors-ligne';
-    if (sheetData[mois]) {
-      renderTransactions(sheetData[mois]);
-      await renderBudgetBars(sheetData[mois], mois);
+    if(!current())return;
+    const rows=sheetData[periodKey(year,mois)] || cacheRead('cache_rows_',year,mois);
+    if(rows) {
+      sheetData[periodKey(year,mois)]=rows;
+      renderTransactions(rows);
+      await renderBudgetBars(rows,mois,year);
+      if(!current())return;
+      renderStats(rows); renderChart(mois,year);
+      await loadSoldes(mois,year,sequence,true);
+    } else {
+      clearPeriodDisplay();
+      for(const id of ['tx-list','budget-bars','stats-bars']) document.getElementById(id).innerHTML='<div class="budget-loading">Données indisponibles pour cet exercice</div>';
     }
-    if (navigator.onLine) showToast('❌ ' + e.message);
+    if(current()) document.getElementById('header-sub').textContent = navigator.onLine?'Données non actualisées':'Hors-ligne';
+    if(navigator.onLine && current()) showToast('❌ '+label+' : '+e.message);
   }
 }
 
-async function loadSoldes(mois) {
+async function loadSoldes(mois, year = viewYear, sequence = loadSequence, cacheOnly = false) {
   
 const cells = [
   mois+'!I5', mois+'!I6',    // TOI
@@ -414,7 +476,7 @@ const cells = [
 ];
 
   const params = cells.map(r=>'ranges='+encodeURIComponent(r)).join('&');
-  const url = 'https://sheets.googleapis.com/v4/spreadsheets/'+SPREADSHEET_ID+'/values:batchGet?'+params+'&valueRenderOption=FORMATTED_VALUE';
+  const url = 'https://sheets.googleapis.com/v4/spreadsheets/'+spreadsheetIdFor(year)+'/values:batchGet?'+params+'&valueRenderOption=FORMATTED_VALUE';
   
 let persoEom=0,persoToday=0,
     jointEom=0,jointToday=0,
@@ -422,6 +484,7 @@ let persoEom=0,persoToday=0,
     elodieEom=0, elodieToday=0;
 
   try {
+    if(cacheOnly || !navigator.onLine) throw new Error('Hors-ligne');
     const resp = await fetch(url, { headers:{ Authorization:'Bearer '+accessToken } });
     if (!resp.ok) throw new Error('Erreur: '+resp.status);
     const json = await resp.json(); const vrs = json.valueRanges||[];
@@ -438,17 +501,18 @@ let persoEom=0,persoToday=0,
     elodieToday = pf(vrs[8]);
 
     // Cacher en localStorage pour le mode offline
-    localStorage.setItem('cache_soldes_'+mois, JSON.stringify({persoEom,persoToday,jointEom,jointToday,epargne,repY,repE,elodieEom,elodieToday}));
+    cacheWrite('cache_soldes_',year,mois,{persoEom,persoToday,jointEom,jointToday,epargne,repY,repE,elodieEom,elodieToday});
   } catch(e) {
     // Fallback cache
-    const cached = localStorage.getItem('cache_soldes_'+mois);
-    if (cached) { const c=JSON.parse(cached); ({persoEom,persoToday,jointEom,jointToday,epargne,repY,repE}=c); }
-    else { showToast('Erreur soldes: '+e.message); return; }
+    const cached = cacheRead('cache_soldes_',year,mois);
+    if (cached) { ({persoEom,persoToday,jointEom,jointToday,epargne,repY,repE,elodieEom=0,elodieToday=0}=cached); }
+    else { if(!cacheOnly) throw e; return; }
   }
   
+if (sequence!==loadSequence || !isViewedPeriod(mois,year)) return;
 if (USER_MODE === 'ELODIE') {
-  setVal('perso-today', elodieToday);
-  setVal('perso-eom', elodieEom);
+  if(hasElodieAccount(year,mois)){setVal('perso-today', elodieToday);setVal('perso-eom', elodieEom);}
+  else for(const id of ['perso-today','perso-eom'])document.getElementById(id).textContent='—';
 } else {
   setVal('perso-today', persoToday);
   setVal('perso-eom', persoEom);
@@ -461,8 +525,8 @@ if (USER_MODE === 'ELODIE') {
 
   // Budget journalier = solde fin de mois ÷ jours restants
   const now = new Date();
-  const daysInMonth = new Date(now.getFullYear(), now.getMonth()+1, 0).getDate();
-  const daysLeft = Math.max(1, daysInMonth - now.getDate() + 1);
+  const progress=monthProgress(year,MONTHS.indexOf(mois),now);
+  const daysLeft=Math.max(1,progress.days-progress.day+1);
 
   const fmtJour = (val) => {
     if (isNaN(val) || val === null || val === undefined) return '—';
@@ -511,16 +575,17 @@ function setVal(id, val) {
   el.className = 'solde-row-val '+(val>=0?'positive':'negative');
 }
 
-async function loadTransactions(mois) {
-  const data = await sheetsGet(`${mois}!A13:AA160`);
-  if (!data || !data.values) return;
-  sheetData[mois] = data.values;
-  // Cache offline
-  try { localStorage.setItem('cache_rows_'+mois, JSON.stringify(data.values)); } catch(e) {}
+async function loadTransactions(mois, year = viewYear, sequence = loadSequence) {
+  const data = await sheetsGet(rowsRange(mois,year),year);
+  if (!data || !data.values) throw new Error('Impossible de lire les opérations');
+  sheetData[periodKey(year,mois)] = data.values;
+  cacheWrite('cache_rows_',year,mois,data.values);
+  if(sequence!==loadSequence || !isViewedPeriod(mois,year))return;
   renderTransactions(data.values);
-  await renderBudgetBars(data.values, mois);
+  await renderBudgetBars(data.values,mois,year);
+  if(sequence!==loadSequence || !isViewedPeriod(mois,year))return;
   renderStats(data.values);
-  renderChart(mois);
+  renderChart(mois,year);
 }
 
 // ============================================================
@@ -536,48 +601,10 @@ function parseRow(row, offset, rowIndex) {
   };
 }
 
-function getTransactionNature(compte, rowIndex, libelle) {
-
-  const lib = (libelle || '').toLowerCase().trim();
-
-  // Ne jamais afficher les anciens soldes
-  if (lib.includes('ancien solde')) {
-    return 'skip';
-  }
-
-  // Range A13:AA160 => index 0 = ligne 13 Google Sheets
-
-  if (compte === 'Épargne') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'income';   // A13:D30
-    if (rowIndex >= 20 && rowIndex <= 37) return 'expense'; // A33:D50
-  }
-
-  if (compte === 'Compte Perso') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'income';   // H13:K30
-    if (rowIndex >= 20 && rowIndex <= 42) return 'expense'; // H33:K55
-    if (rowIndex >= 45 && rowIndex <= 135) return 'expense'; // H58:K148
-  }
-
-  
-if (compte === 'Compte Joint') {
-  if (rowIndex >= 0 && rowIndex <= 17) return 'income';    // O13:R30 revenus
-  if (rowIndex >= 20 && rowIndex <= 42) return 'expense';  // O33:R55 charges fixes
-
-  // O58:R60 = lignes budget prévisionnel Courses / Essence / Autre
-  // Ces lignes ne sont pas de vraies opérations, donc on les masque.
-  if (rowIndex >= 45 && rowIndex <= 47) return 'skip';
-
-  if (rowIndex >= 48 && rowIndex <= 135) return 'expense'; // O61:R148 vraies charges variables
-}
-
-
-  if (compte === 'Compte Perso Elodie') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'income';   // X13:AA30
-    if (rowIndex >= 20 && rowIndex <= 42) return 'expense'; // X33:AA55
-    if (rowIndex >= 45 && rowIndex <= 135) return 'expense'; // X58:AA148
-  }
-
-  return 'expense';
+function getTransactionNature(compte,rowIndex,libelle,year=viewYear,mois=getViewMonthName()) {
+  if(String(libelle||'').toLowerCase().includes('ancien solde'))return 'skip';
+  const type=rowType(compte,rowIndex,year,mois);
+  return type==='Revenu'?'income':type?'expense':'skip';
 }
 
 function getColsForCompte(compte) {
@@ -600,33 +627,7 @@ function getColsForCompte(compte) {
   return null;
 }
 
-function getTypeForCompteRow(compte, rowIndex) {
-
-  if (compte === 'Épargne') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'Revenu';
-    if (rowIndex >= 20 && rowIndex <= 37) return 'Dépense';
-  }
-
-  if (compte === 'Compte Perso') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'Revenu';
-    if (rowIndex >= 20 && rowIndex <= 42) return 'Charge fixe';
-    if (rowIndex >= 45 && rowIndex <= 135) return 'Charge variable';
-  }
-
-  if (compte === 'Compte Joint') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'Revenu';
-    if (rowIndex >= 20 && rowIndex <= 42) return 'Charge fixe';
-    if (rowIndex >= 48 && rowIndex <= 135) return 'Charge variable';
-  }
-
-  if (compte === 'Compte Perso Elodie') {
-    if (rowIndex >= 0 && rowIndex <= 17) return 'Revenu';
-    if (rowIndex >= 20 && rowIndex <= 42) return 'Charge fixe';
-    if (rowIndex >= 45 && rowIndex <= 135) return 'Charge variable';
-  }
-
-  return 'Charge variable';
-}
+function getTypeForCompteRow(compte,rowIndex) { return rowType(compte,rowIndex); }
 
 function setChipValue(groupId, value) {
   const group = document.getElementById(groupId);
@@ -664,10 +665,9 @@ function openEditTransaction(key) {
     return;
   }
 
-  const type = getTypeForCompteRow(
-    tx.compte,
-    tx.rowIndex
-  );
+  if(legacyPeriod(tx.year,tx.mois)){showToast('Archive en lecture seule');return;}
+  const type = getTypeForCompteRow(tx.compte,tx.rowIndex);
+  if (!isViewedPeriod(tx.mois,tx.year) || navigationBusy) return;
 
   editingTransaction = {
     ...tx,
@@ -677,8 +677,10 @@ function openEditTransaction(key) {
   document.getElementById('input-date').value =
     toInputDateValue(tx.date);
 
-  document.getElementById('input-mois').value =
-    getViewMonthName();
+  document.getElementById('input-mois').value = tx.mois;
+  document.getElementById('input-year').value = String(tx.year);
+  document.getElementById('input-mois').disabled = true;
+  document.getElementById('input-year').disabled = true;
 
   document.getElementById('input-montant').value =
     Math.abs(tx.mnt);
@@ -716,7 +718,7 @@ async function deleteTransactionByKey(key) {
   }
 
   const ok = confirm(
-    `Supprimer cette opération ?\n\n${tx.lib}\n${fmt(Math.abs(tx.mnt))}`
+    `Supprimer cette opération de ${tx.mois} ${tx.year} ?\n\n${tx.lib}\n${fmt(Math.abs(tx.mnt))}`
   );
 
   if (!ok) return;
@@ -729,18 +731,14 @@ async function deleteTransactionByKey(key) {
   }
 
   try {
-    const mois = getViewMonthName();
-
-    await sheetsUpdate(
-      `${mois}!${cols.start}${tx.sheetRow}:${cols.end}${tx.sheetRow}`,
-      [['', '', '', '']]
-    );
-
-    showToast('✅ Opération supprimée');
-
-    sheetData = {};
-
-    await loadMonth(mois);
+    const {mois,year}=tx;
+    assertWritablePeriod(year,mois,tx.compte);
+    if(!isViewedPeriod(mois,year)||navigationBusy) return;
+    const result=await sheetsUpdate(`${mois}!${cols.start}${tx.sheetRow}:${cols.end}${tx.sheetRow}`,[['','','','']],year);
+    if(!result)return;
+    showToast(`✅ Opération supprimée de ${mois} ${year}`);
+    invalidatePeriod(year,mois);
+    if(isViewedPeriod(mois,year))await loadMonth(mois,year);
 
   } catch (e) {
     showToast('❌ Suppression impossible : ' + e.message);
@@ -789,16 +787,6 @@ function renderTransactions(rows) {
 
     if (!r.lib || !r.mnt) return;
 
-    // ✅ Masquer les 3 lignes budget prévisionnel du Compte Joint
-    // Google Sheets : O58:R60
-    if (
-      currentCompteFilter === 'Compte Joint' &&
-      sheetRow >= 58 &&
-      sheetRow <= 60
-    ) {
-      return;
-    }
-
     const nature = getTransactionNature(
       currentCompteFilter,
       i,
@@ -815,7 +803,8 @@ function renderTransactions(rows) {
       ...r,
       nature,
       sheetRow,
-      compte: currentCompteFilter
+      compte: currentCompteFilter,
+      mois: getViewMonthName(), year: viewYear
     });
 
   });
@@ -843,14 +832,14 @@ function renderTransactions(rows) {
     const amountClass = isIncome ? 'income' : 'expense';
 
     const key =
-      `${r.compte}|${r.sheetRow}`;
+      `${r.year}|${r.mois}|${r.compte}|${r.sheetRow}`;
 
     txActionMap[key] = r;
 
     return `
-      <div class="tx-swipe" data-key="${escHtml(key)}">
+      <div class="${legacyPeriod(r.year,r.mois)?'tx-archive':'tx-swipe'}" data-key="${escHtml(key)}">
 
-        <div class="tx-actions">
+        ${legacyPeriod(r.year,r.mois)?'':`<div class="tx-actions">
 
           <button class="tx-action-btn tx-edit" data-key="${escHtml(key)}">
             <i class="ti ti-edit"></i>
@@ -862,7 +851,7 @@ function renderTransactions(rows) {
             Supprimer
           </button>
 
-        </div>
+        </div>`}
 
         <div class="tx-item">
           <div class="tx-icon ${getIconClass(r.cat, isIncome)}">
@@ -884,18 +873,21 @@ function renderTransactions(rows) {
       </div>
     `;
 
-  }).join('');
+  }).join('') + (legacyPeriod(viewYear,getViewMonthName())?'<div class="budget-loading">Archive historique · lecture seule</div>':'');
 }
 
 // ============================================================
 // BUDGET BARS
 // ============================================================
 
-async function renderBudgetBars(rows, mois) {
+async function renderBudgetBars(rows, mois = getViewMonthName(), year = viewYear) {
   const container = document.getElementById('budget-bars');
+  if(legacyPeriod(year,mois)){container.innerHTML='<div class="budget-loading">Budget historique : voir Google Sheets</div>';return;}
   if (!rows[45]) { container.innerHTML='<div class="budget-loading">Aucune donnée</div>'; return; }
 
-  const budgets = await getBudgetsFromSheet(mois || getViewMonthName());
+  const budgets = await getBudgetsFromSheet(mois,year);
+  if(!isViewedPeriod(mois,year))return;
+  if(!budgets){container.innerHTML='<div class="budget-loading">Budgets indisponibles</div>';return;}
   const budgetRows = [
     { label:'Courses',   restant:parseFloat(rows[45] && rows[45][16])||0, total:budgets.courses },
     { label:'Carburant', restant:parseFloat(rows[46] && rows[46][16])||0, total:budgets.carburant },
@@ -903,13 +895,12 @@ async function renderBudgetBars(rows, mois) {
   ];
 
   const now = new Date();
-  const daysInMonth = new Date(now.getFullYear(),now.getMonth()+1,0).getDate();
-  const dayOfMonth = now.getDate();
+  const {days:daysInMonth,day:dayOfMonth}=monthProgress(year,MONTHS.indexOf(mois),now);
   const pctMois = Math.round(dayOfMonth/daysInMonth*100);
   const { seuil } = getSettings();
   const isEndOfMonth = dayOfMonth >= daysInMonth-4;
 
-  checkBudgetAlerts(budgetRows);
+  if(year===now.getFullYear() && MONTHS.indexOf(mois)===now.getMonth()) checkBudgetAlerts(budgetRows);
 
   container.innerHTML = `
     <div class="budget-header-row">
@@ -940,96 +931,52 @@ async function renderBudgetBars(rows, mois) {
 // ============================================================
 // GRAPHIQUE DÉPENSES CUMULÉES
 // ============================================================
-async function renderChart(mois) {
-  const rows = sheetData[mois];
-  if (!rows) return;
-
-  const { comparaison } = getSettings();
-  const offset = currentChartCompte==='Compte Joint' ? 14 : 7;
-  const varStart = currentChartCompte==='Compte Joint' ? 48 : 45;
-
-  const now = new Date();
-  const year = now.getFullYear();
-  const daysInMonth = new Date(year, viewMonth+1, 0).getDate();
-
-  // Calculer dépenses cumulées jour par jour — charges fixes + variables
-  // Charges fixes : index 9-20 (L22-L33), variables : index 23+ perso / 27+ joint
-  const fixeStart = 20, fixeEnd = 42;
-  const depParJour = new Array(daysInMonth).fill(0);
-  rows.forEach((row, i) => {
-    const isFixe = i >= fixeStart && i <= fixeEnd;
-    const isVar = i >= varStart;
-    if (!isFixe && !isVar) return;
-    const mnt = parseFloat(row[offset+2])||0;
-    const d = parseDate(row[offset]);
-    if (!d || mnt <= 0) return;
-    // Dépenses antérieures au mois affiché (ex: 28 mai dans onglet Juin) → placées au jour 1
-    const depMonth = d.getMonth();
-    const depYear = d.getFullYear();
-    const now = new Date();
-    let day;
-    if (depYear < now.getFullYear() || depMonth < viewMonth) {
-      day = 1;
-    } else {
-      day = d.getDate();
-    }
-    if (day >= 1 && day <= daysInMonth) depParJour[day-1] += mnt;
+function cumulativeExpenses(rows, year, month, compte, days) {
+  const offset=compte==='Compte Joint'?14:7;
+  const daily=Array(days).fill(0);
+  rows.forEach((row,i)=>{
+    const isExpense=getTransactionNature(compte,i,row[offset+1],year,MONTHS[month])==='expense';
+    if(!isExpense)return;
+    const amount=parseFloat(row[offset+2])||0,d=parseDate(row[offset]);
+    if(!d||amount<=0)return;
+    const diff=(d.getFullYear()-year)*12+d.getMonth()-month;
+    if(diff>0)return;
+    const day=diff<0?1:Math.min(d.getDate(),days);
+    daily[day-1]+=amount;
   });
-  // Cumuler
-  const cumul = depParJour.reduce((acc, v, i) => { acc.push((acc[i-1]||0)+v); return acc; }, []);
-
-  // Série de comparaison
-  let cumulComp = null, labelComp = '';
-  if (comparaison !== 'none') {
-    let compMois = '';
-    if (comparaison === 'prev_month') {
-      compMois = MONTHS[(viewMonth-1+12)%12];
-      labelComp = compMois;
-    } else {
-      compMois = MONTHS[viewMonth]; // même mois an-1
-      labelComp = compMois+' '+(year-1);
+  return daily.reduce((acc,v,i)=>{acc.push((acc[i-1]||0)+v);return acc;},[]);
+}
+async function renderChart(mois, year = viewYear) {
+  const sequence=++chartSequence;
+  if(!isViewedPeriod(mois,year))return;
+  const rows=sheetData[periodKey(year,mois)];
+  if(!rows)return;
+  const month=MONTHS.indexOf(mois), compte=currentChartCompte;
+  const {comparaison}=getSettings();
+  const {days:daysInMonth,day:today}=monthProgress(year,month);
+  const cumul=cumulativeExpenses(rows,year,month,compte,daysInMonth);
+  let cumulComp=null,labelComp='';
+  const comp=comparaison==='prev_month'?shiftPeriod(year,month,-1):comparaison==='prev_year'&&SPREADSHEETS_BY_YEAR[year-1]?{year:year-1,month,name:mois}:null;
+  if(comp){
+    const k=periodKey(comp.year,comp.name);
+    let compRows=sheetData[k]||cacheRead('cache_rows_',comp.year,comp.name);
+    if(!compRows&&navigator.onLine){
+      try {const data=await sheetsGet(rowsRange(comp.name,comp.year),comp.year);if(data?.values){compRows=data.values;sheetData[k]=compRows;cacheWrite('cache_rows_',comp.year,comp.name,compRows);}}catch{}
     }
-    const compRows = sheetData[compMois] || JSON.parse(localStorage.getItem('cache_rows_'+compMois)||'null');
-    if (compRows) {
-      const compDays = new Array(daysInMonth).fill(0);
-      compRows.forEach((row, i) => {
-        const isFixe = i >= fixeStart && i <= fixeEnd;
-        const isVar = i >= varStart;
-        if (!isFixe && !isVar) return;
-        const mnt = parseFloat(row[offset+2])||0;
-        const d = parseDate(row[offset]);
-        if (!d || mnt <= 0) return;
-        const compMonthIdx = MONTHS.indexOf(compMois);
-        const depMonth = d.getMonth();
-        let day;
-        if (depMonth < compMonthIdx) {
-          day = 1;
-        } else {
-          day = d.getDate();
-        }
-        if (day >= 1 && day <= daysInMonth) compDays[day-1] += mnt;
-      });
-      cumulComp = compDays.reduce((acc, v, i) => { acc.push((acc[i-1]||0)+v); return acc; }, []);
-    } else if (comparaison === 'prev_month' && navigator.onLine) {
-      // Charger le mois précédent en arrière-plan
-      try {
-        const data = await sheetsGet(`${compMois}!A13:AA120`);
-        if (data?.values) {
-          sheetData[compMois] = data.values;
-          localStorage.setItem('cache_rows_'+compMois, JSON.stringify(data.values));
-          renderChart(mois); return;
-        }
-      } catch(e) {}
+    if(compRows){
+      const daysComp=new Date(comp.year,comp.month+1,0).getDate();
+      cumulComp=cumulativeExpenses(compRows,comp.year,comp.month,compte,daysComp);
+      if(cumulComp.length<daysInMonth)cumulComp.push(...Array(daysInMonth-cumulComp.length).fill(cumulComp[cumulComp.length-1]||0));
+      labelComp=`${comp.name} ${comp.year}`;
     }
   }
-
-  const labels = Array.from({length:daysInMonth},(_,i)=>i+1);
-  // Tronquer à aujourd'hui si c'est le mois courant
-  const today = viewMonth===now.getMonth() ? now.getDate() : daysInMonth;
-  const cumulAff = cumul.slice(0, today);
+  if(sequence!==chartSequence||!isViewedPeriod(mois,year)||compte!==currentChartCompte)return;
+  const labels=Array.from({length:daysInMonth},(_,i)=>i+1);
+  const cumulAff=cumul.slice(0,today);
+  if(today===0 && cumul[0]>0) cumulAff.push(cumul[0]);
 
   const datasets = [{
-    label: 'Ce mois',
+    label: `${mois} ${year}`,
     data: cumulAff,
     borderColor: '#1D9E75',
     backgroundColor: 'rgba(29,158,117,0.08)',
@@ -1053,7 +1000,7 @@ async function renderChart(mois) {
   }
 
   const ctx = document.getElementById('chart-depenses');
-  if (!ctx) return;
+  if (!ctx || typeof Chart==='undefined') return;
   if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
 
   chartInstance = new Chart(ctx, {
@@ -1093,13 +1040,13 @@ async function renderChart(mois) {
 function renderStats(rows) {
   const cats = {};
   rows.forEach((row,i) => {
-    if(i < 48 || i > 135) return;
+    if(rowType('Compte Joint',i)!=='Charge variable') return;
     const mnt=parseFloat(row[16])||0, cat=row[17]||'Autre';
     if(mnt>0&&row[14]) cats[cat]=(cats[cat]||0)+mnt;
   });
   let chargesFixes=0;
   rows.forEach((row,i) => {
-    if(i<20||i>42) return;
+    if(rowType('Compte Joint',i)!=='Charge fixe') return;
     const mnt=parseFloat(row[16])||0; if(mnt>0) chargesFixes+=mnt;
   });
   const container = document.getElementById('stats-bars');
@@ -1117,24 +1064,21 @@ function renderStats(rows) {
 // RÉSUMÉ ANNUEL
 // ============================================================
 
-async function loadAnnuel() {
+async function loadAnnuel(year = viewYear) {
+  const sequence=++annualSequence;
+  document.getElementById('annuel-title').textContent=`Résumé ${year}`;
   const container = document.getElementById('annuel-content');
   container.innerHTML = '<div class="budget-loading">Chargement de l\'année...</div>';
-  const currentMonthIdx = new Date().getMonth();
+  const active=activeBudgetPeriod();
+  const currentMonthIdx=year<active.year?11:year===active.year?active.month: -1;
   const results = [];
 
   for (let i = 0; i <= currentMonthIdx; i++) {
     const mois = MONTHS[i];
     try {
-      let rows = sheetData[mois];
-      if (!rows) {
-        const cached = localStorage.getItem('cache_rows_'+mois);
-        if (cached) { rows = JSON.parse(cached); sheetData[mois] = rows; }
-        else if (navigator.onLine) {
-          const data = await sheetsGet(`${mois}!A13:AA160`);
-          if (data && data.values) { rows = data.values; sheetData[mois] = rows; localStorage.setItem('cache_rows_'+mois, JSON.stringify(rows)); }
-        }
-      }
+      const key=periodKey(year,mois);
+      let rows=sheetData[key]||cacheRead('cache_rows_',year,mois);
+      if(!rows&&navigator.onLine){const data=await sheetsGet(rowsRange(mois,year),year);if(data?.values){rows=data.values;sheetData[key]=rows;cacheWrite('cache_rows_',year,mois,rows);}}
       if (!rows) { results.push({ mois, revJoint:0, depJoint:0, revPerso:0, depPerso:0, err:true }); continue; }
 
       
@@ -1143,37 +1087,20 @@ let revJoint=0, depJoint=0,
     revElodie=0, depElodie=0;
 
       const today = new Date(); today.setHours(23,59,59,0);
-      rows.forEach((row,i) => {
-        const mntJ = parseFloat(row[16])||0;
-        const mntP = parseFloat(row[9])||0;
-        const dateJ = parseDate(row[14]);
-        const dateP = parseDate(row[7]);
-        const mntE = parseFloat(row[25])||0;   // X → montant
-        const dateE = parseDate(row[23]);      // X → date
-
-        if (i===0) {
-          if (mntJ !== 0) revJoint += mntJ;
-          if (mntP !== 0) revPerso += mntP;
-          if (mntE !== 0) revElodie += mntE;
-        }
-        if (i>=1 && i<=17) {
-          if (mntJ > 0 && dateJ && dateJ <= today) revJoint += mntJ;
-          if (mntP > 0 && dateP && dateP <= today) revPerso += mntP;
-          if (mntE > 0 && dateE && dateE <= today) revElodie += mntE;
-        }
-        if (i>=20 && i<=42) {
-          if (mntJ > 0 && dateJ && dateJ <= today) depJoint += mntJ;
-          if (mntP > 0 && dateP && dateP <= today) depPerso += mntP;
-          if (mntE > 0 && dateE && dateE <= today) depElodie += mntE;
-        }
-        if (i>=48 && i<=135) {
-          if (mntJ > 0 && dateJ && dateJ <= today) depJoint += mntJ;
-        }
-        if (i>=45 && i<=135) {
-          if (mntP > 0 && dateP && dateP <= today) depPerso += mntP;
-          if (mntE > 0 && dateE && dateE <= today) depElodie += mntE;
-        }
-      });
+      const sums={};
+      for(const [compte,off] of [['Compte Joint',14],['Compte Perso',7],['Compte Perso Elodie',23]]) {
+        const sum={rev:0,dep:0};
+        rows.forEach((row,i)=>{
+          const type=rowType(compte,i,year,mois), amount=parseFloat(row[off+2])||0, date=parseDate(row[off]);
+          if(!type)return;
+          if(type==='Revenu'&&i===0)sum.rev+=amount;
+          else if(amount>0&&date&&date<=today){if(type==='Revenu')sum.rev+=amount;else sum.dep+=amount;}
+        });
+        sums[compte]=sum;
+      }
+      ({rev:revJoint,dep:depJoint}=sums['Compte Joint']);
+      ({rev:revPerso,dep:depPerso}=sums['Compte Perso']);
+      ({rev:revElodie,dep:depElodie}=sums['Compte Perso Elodie']);
       
 results.push({
   mois,
@@ -1193,6 +1120,7 @@ results.push({
     }
   }
 
+  if(sequence!==annualSequence||year!==viewYear)return;
   const totRevJ = results.reduce((s,r)=>s+r.revJoint,0);
   const totDepJ = results.reduce((s,r)=>s+r.depJoint,0);
   const totRevP = results.reduce((s,r)=>s+r.revPerso,0);
@@ -1209,12 +1137,12 @@ container.innerHTML = `
 
     <div id="annuel-joint"><div class="annuel-table">
       <div class="annuel-header"><span>Mois</span><span>Revenus</span><span>Dépenses</span><span>Solde</span></div>
-      ${results.map(r=>`<div class="annuel-row ${r.err?'annuel-err':''}" onclick="jumpToMonth('${r.mois}')"><span class="annuel-mois">${r.mois.substring(0,3)}</span><span class="annuel-rev">${r.err?'—':fmt(r.revJoint)}</span><span class="annuel-dep">${r.err?'—':fmt(r.depJoint)}</span><span class="annuel-sol ${(r.soldeJoint||0)>=0?'positive':'negative'}">${r.err?'—':fmt(r.soldeJoint)}</span></div>`).join('')}
+      ${results.map(r=>`<div class="annuel-row ${r.err?'annuel-err':''}" onclick="jumpToMonth('${r.mois}',${year})"><span class="annuel-mois">${r.mois.substring(0,3)}</span><span class="annuel-rev">${r.err?'—':fmt(r.revJoint)}</span><span class="annuel-dep">${r.err?'—':fmt(r.depJoint)}</span><span class="annuel-sol ${(r.soldeJoint||0)>=0?'positive':'negative'}">${r.err?'—':fmt(r.soldeJoint)}</span></div>`).join('')}
       <div class="annuel-total"><span>Total</span><span>${fmt(totRevJ)}</span><span>${fmt(totDepJ)}</span><span class="${(totRevJ-totDepJ)>=0?'positive':'negative'}">${fmt(totRevJ-totDepJ)}</span></div>
     </div></div>
     <div id="annuel-perso" style="display:none"><div class="annuel-table">
       <div class="annuel-header"><span>Mois</span><span>Revenus</span><span>Dépenses</span><span>Solde</span></div>
-      ${results.map(r=>`<div class="annuel-row ${r.err?'annuel-err':''}" onclick="jumpToMonth('${r.mois}')"><span class="annuel-mois">${r.mois.substring(0,3)}</span><span class="annuel-rev">${r.err?'—':fmt(r.revPerso)}</span><span class="annuel-dep">${r.err?'—':fmt(r.depPerso)}</span><span class="annuel-sol ${(r.soldePerso||0)>=0?'positive':'negative'}">${r.err?'—':fmt(r.soldePerso)}</span></div>`).join('')}
+      ${results.map(r=>`<div class="annuel-row ${r.err?'annuel-err':''}" onclick="jumpToMonth('${r.mois}',${year})"><span class="annuel-mois">${r.mois.substring(0,3)}</span><span class="annuel-rev">${r.err?'—':fmt(r.revPerso)}</span><span class="annuel-dep">${r.err?'—':fmt(r.depPerso)}</span><span class="annuel-sol ${(r.soldePerso||0)>=0?'positive':'negative'}">${r.err?'—':fmt(r.soldePerso)}</span></div>`).join('')}
       <div class="annuel-total"><span>Total</span><span>${fmt(totRevP)}</span><span>${fmt(totDepP)}</span><span class="${(totRevP-totDepP)>=0?'positive':'negative'}">${fmt(totRevP-totDepP)}</span></div>
     </div></div>`;
 }
@@ -1226,47 +1154,50 @@ function switchAnnuelTab(which, el) {
   document.getElementById('annuel-perso').style.display = which==='perso'?'block':'none';
 }
 
-function jumpToMonth(mois) {
-  const idx = MONTHS.indexOf(mois);
-  if (idx < 0 || idx > new Date().getMonth()) return;
-  viewMonth = idx;
-  updateMonthNav();
-  // Aller sur dashboard
+async function jumpToMonth(mois, year=viewYear) {
+  const idx=MONTHS.indexOf(mois);if(idx<0)return;
+  if(!await navigateToPeriod(year,idx))return;
   document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));
   document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));
   document.querySelector('[data-screen="dashboard"]').classList.add('active');
   document.getElementById('screen-dashboard').classList.add('active');
-  loadMonth(mois);
 }
 
 // ============================================================
 // PARAMÈTRES
 // ============================================================
 
-async function getBudgetsFromSheet(mois) {
+async function getBudgetsFromSheet(mois, year=viewYear) {
   const cells=[`${mois}!V4`,`${mois}!V5`,`${mois}!V6`];
   const params=cells.map(r=>`ranges=${encodeURIComponent(r)}`).join('&');
   try {
-    const resp=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values:batchGet?${params}&valueRenderOption=UNFORMATTED_VALUE`,{headers:{Authorization:'Bearer '+accessToken}});
-    if(!resp.ok) return {courses:500,carburant:240,autre:400};
-    const json=await resp.json(); const vrs=json.valueRanges||[];
-    return {courses:parseFloat(vrs[0]?.values?.[0]?.[0])||500,carburant:parseFloat(vrs[1]?.values?.[0]?.[0])||240,autre:parseFloat(vrs[2]?.values?.[0]?.[0])||400};
-  } catch(e) { return {courses:500,carburant:240,autre:400}; }
+    if(!navigator.onLine)throw new Error('Hors-ligne');
+    const resp=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values:batchGet?${params}&valueRenderOption=UNFORMATTED_VALUE`,{headers:{Authorization:'Bearer '+accessToken}});
+    if(!resp.ok)throw new Error('Erreur budgets');
+    const vrs=(await resp.json()).valueRanges||[];
+    const amounts=vrs.map(v=>v.values?.[0]?.[0]);
+    if(amounts.length!==3||amounts.some(v=>v==null||v===''||!Number.isFinite(Number(v))))return null;
+    const b={courses:Number(amounts[0]),carburant:Number(amounts[1]),autre:Number(amounts[2])};
+    cacheWrite('cache_budgets_',year,mois,b);return b;
+  } catch {return cacheRead('cache_budgets_',year,mois);}
 }
-
-
-async function saveBudgetsToSheet(mois,courses,carburant,autre) {
-  const resp=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values:batchUpdate`,{
+async function saveBudgetsToSheet(mois,courses,carburant,autre,year=viewYear){
+  const resp=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values:batchUpdate`,{
     method:'POST',headers:{Authorization:'Bearer '+accessToken,'Content-Type':'application/json'},
-    body:JSON.stringify({valueInputOption:'RAW',data:[
-      {range:`${mois}!V4`,values:[[courses]]},{range:`${mois}!V5`,values:[[carburant]]},{range:`${mois}!V6`,values:[[autre]]}
-    ]})
-  });
-  if(!resp.ok) throw new Error('Erreur budgets: '+resp.status);
+    body:JSON.stringify({valueInputOption:'RAW',data:[{range:`${mois}!V4`,values:[[courses]]},{range:`${mois}!V5`,values:[[carburant]]},{range:`${mois}!V6`,values:[[autre]]}]})});
+  if(!resp.ok)throw new Error('Erreur budgets: '+resp.status);
+  cacheWrite('cache_budgets_',year,mois,{courses,carburant,autre});
+}
+function invalidatePeriod(year,mois) {
+  delete sheetData[periodKey(year,mois)];
+  ['cache_rows_','cache_soldes_','cache_budgets_'].forEach(prefix=>localStorage.removeItem(prefix+periodKey(year,mois)));
 }
 
 async function openSettings() {
-
+  if(navigationBusy)return;
+  const year=viewYear,mois=getViewMonthName();
+  settingsPeriod={year,mois};
+  document.getElementById('settings-budget-title').textContent=`Budgets mensuels (joint) – ${mois} ${year}`;
   updateAppVersionDisplay();
 
   const s = getSettings();
@@ -1295,38 +1226,35 @@ async function openSettings() {
     );
   });
 
-  const mois = getViewMonthName();
-
-  const b = await getBudgetsFromSheet(mois);
-
-  document.getElementById('budget-courses').value = b.courses;
-  document.getElementById('budget-carburant').value = b.carburant;
-  document.getElementById('budget-autre').value = b.autre;
-
-  const nextName = getNextMonthName();
-
-  document.getElementById('btn-prepare-label').textContent =
-    'Préparer ' + nextName + ' 2026';
-
-  const exists = await sheetExists(nextName);
-
-  const btn = document.getElementById('btn-prepare-month');
-
-  btn.disabled = exists;
-  btn.style.opacity = exists ? '0.4' : '1';
-
-  document.getElementById('next-month-info').textContent =
-    exists
-      ? "L'onglet " + nextName + " existe déjà."
-      : "Créer l'onglet " + nextName + " à partir de " + mois + ".";
-
+  // Ouvrir le modal avant la lecture : la navigation ne peut pas changer son exercice.
   document.getElementById('modal-settings').classList.add('open');
-
+  const saveBtn=document.getElementById('btn-save-settings');
+  saveBtn.disabled=true;
+  const prep=document.getElementById('btn-prepare-month');prep.disabled=true;
+  const b=await getBudgetsFromSheet(mois,year);
+  if(!settingsPeriod||settingsPeriod.year!==year||settingsPeriod.mois!==mois)return;
+  const editable=!!b&&!legacyPeriod(year,mois);
+  for(const id of ['budget-courses','budget-carburant','budget-autre'])document.getElementById(id).disabled=!editable;
+  document.getElementById('budget-courses').value=b?.courses??'';
+  document.getElementById('budget-carburant').value=b?.carburant??'';
+  document.getElementById('budget-autre').value=b?.autre??'';
+  saveBtn.disabled=false;
+  const next=shiftPeriod(year,viewMonth,1);
+  document.getElementById('btn-prepare-label').textContent=next?`Préparer ${next.name} ${next.year}`:'Exercice suivant non configuré';
+  try{
+    const exists=next?await sheetExists(next.name,next.year):false;
+    if(!settingsPeriod||settingsPeriod.year!==year||settingsPeriod.mois!==mois)return;
+    const canPrepare=next&&next.year===year&&!exists&&!legacyPeriod(year,mois)&&hasElodieAccount(year,mois);
+    prep.disabled=!canPrepare;
+    prep.style.opacity=canPrepare?'1':'0.4';
+    document.getElementById('next-month-info').textContent=exists?`L'onglet ${next.name} ${next.year} existe déjà.`:canPrepare?`Créer ${next.name} ${next.year} à partir de ${mois} ${year}.`:'Le nouvel exercice doit être configuré séparément.';
+  } catch(e) {document.getElementById('next-month-info').textContent='Impossible de vérifier le mois suivant.';}
 }
 
-function closeSettings() { document.getElementById('modal-settings').classList.remove('open'); }
+function closeSettings() { document.getElementById('modal-settings').classList.remove('open'); settingsPeriod=null; }
 
 async function saveSettingsHandler() {
+  const period=settingsPeriod; if(!period||!isViewedPeriod(period.mois,period.year))return;
 
   const name1 =
     document.getElementById('settings-name1').value.trim() || 'Yoann';
@@ -1349,14 +1277,9 @@ async function saveSettingsHandler() {
   const comparaison =
     getChipVal('chips-comparaison') || 'prev_month';
 
-  const courses =
-    parseFloat(document.getElementById('budget-courses').value) || 500;
-
-  const carburant =
-    parseFloat(document.getElementById('budget-carburant').value) || 240;
-
-  const autre =
-    parseFloat(document.getElementById('budget-autre').value) || 400;
+  const budgetInputs=['budget-courses','budget-carburant','budget-autre'].map(id=>document.getElementById(id));
+  const [courses,carburant,autre]=budgetInputs.map(el=>Number(el.value));
+  if(!budgetInputs[0].disabled&&budgetInputs.some(el=>el.value.trim()===''||!Number.isFinite(Number(el.value))||Number(el.value)<0)){showToast('Budgets invalides');return;}
 
   const btn = document.getElementById('btn-save-settings');
   btn.disabled = true;
@@ -1447,11 +1370,12 @@ async function saveSettingsHandler() {
     }
 
     // Sauvegarde budgets
-    await saveBudgetsToSheet(
-      getViewMonthName(),
+    if(!legacyPeriod(period.year,period.mois)&&!budgetInputs[0].disabled) await saveBudgetsToSheet(
+      period.mois,
       courses,
       carburant,
-      autre
+      autre,
+      period.year
     );
 
     closeSettings();
@@ -1460,9 +1384,8 @@ async function saveSettingsHandler() {
 
     applyProfileNames();
 
-    sheetData = {};
-
-    await loadMonth(getViewMonthName());
+    invalidatePeriod(period.year,period.mois);
+    if(isViewedPeriod(period.mois,period.year))await loadMonth(period.mois,period.year);
 
   } catch (e) {
 
@@ -1479,13 +1402,10 @@ async function saveSettingsHandler() {
 // ============================================================
 // PRÉPARER MOIS SUIVANT
 // ============================================================
-async function sheetExists(name) {
-  try {
-    const resp=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}?fields=sheets.properties.title`,{headers:{Authorization:'Bearer '+accessToken}});
-    if(!resp.ok) return false;
-    const json=await resp.json();
-    return (json.sheets||[]).some(s=>s.properties.title===name);
-  } catch(e){return false;}
+async function sheetExists(name, year=viewYear) {
+  const resp=await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}?fields=sheets.properties.title`,{headers:{Authorization:'Bearer '+accessToken}});
+  if(!resp.ok){if(resp.status===401)refreshToken();throw new Error('Accès au budget '+year+' impossible ('+resp.status+')');}
+  const json=await resp.json();return (json.sheets||[]).some(s=>s.properties.title===name);
 }
 
 function addMonths(dateStr, n) {
@@ -1511,8 +1431,12 @@ function addMonths(dateStr, n) {
 
 async function prepareNextMonth() {
 
-  const moisActuel = getCurrentMonthName();
-  const moisSuivant = getNextMonthName();
+  const period=settingsPeriod;
+  if(!period||!isViewedPeriod(period.mois,period.year))return;
+  const year=period.year,moisActuel=period.mois,next=shiftPeriod(year,viewMonth,1);
+  if(legacyPeriod(year,moisActuel)||!hasElodieAccount(year,moisActuel)){showToast('Onglet historique : création non disponible');return;}
+  if(!next||next.year!==year){showToast('Le prochain exercice doit être préparé séparément.');return;}
+  const moisSuivant=next.name;
 
   const btn = document.getElementById('btn-prepare-month');
   btn.disabled = true;
@@ -1541,14 +1465,15 @@ async function prepareNextMonth() {
 
     params.set('valueRenderOption', valueRenderOption);
 
-    return `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values:batchGet?${params.toString()}`;
+    return `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values:batchGet?${params.toString()}`;
   };
 
   try {
+    if(await sheetExists(moisSuivant,year))throw new Error(`${moisSuivant} ${year} existe déjà : aucune modification.`);
 
     // 1. Récupérer l'onglet du mois actuel
     const metaResp = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}?fields=sheets.properties`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}?fields=sheets.properties`,
       {
         headers: {
           Authorization: 'Bearer ' + accessToken
@@ -1572,7 +1497,7 @@ async function prepareNextMonth() {
 
     // 2. Dupliquer l'onglet
     const duplicateResp = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}:batchUpdate`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}:batchUpdate`,
       {
         method: 'POST',
         headers: {
@@ -1734,7 +1659,7 @@ const budgetJointDates =
 
     // 5. Réécrire les reports, revenus et charges fixes
     const updateResp = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values:batchUpdate`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values:batchUpdate`,
       {
         method: 'POST',
         headers: {
@@ -1792,7 +1717,7 @@ const budgetJointDates =
 
     // 6. Nettoyer les zones mensuelles à ne pas conserver
     const clearResp = await fetch(
-  `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values:batchClear`,
+  `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetIdFor(year)}/values:batchClear`,
   {
     method: 'POST',
     headers: {
@@ -1821,16 +1746,13 @@ await sheetsUpdate(
   Array.from(
     { length: 91 },
     () => ['', '', '', '']
-  )
+  ),year
 );
 
   
 
     // 7. Nettoyer les caches locaux
-    sheetData = {};
-
-    localStorage.removeItem('cache_rows_' + moisSuivant);
-    localStorage.removeItem('cache_soldes_' + moisSuivant);
+    invalidatePeriod(year,moisSuivant);
 
     closeSettings();
 
@@ -1843,7 +1765,7 @@ await sheetsUpdate(
     btn.disabled = false;
 
     document.getElementById('btn-prepare-label').textContent =
-      'Préparer ' + getNextMonthName() + ' 2026';
+      `Préparer ${moisSuivant} ${year}`;
 
   }
 
@@ -1866,11 +1788,12 @@ function numberToCol(n) {
 }
 function offsetCol(col, offset) { return numberToCol(colToNumber(col) + offset); }
 function isBlankCell(v) { return v === undefined || v === null || String(v).trim() === ''; }
-async function findFirstEmptyTableRow(mois, compte, type) {
-  const table = TABLES[compte] && TABLES[compte][type];
+async function findFirstEmptyTableRow(mois, compte, type, year=viewYear) {
+  assertWritablePeriod(year,mois,compte);
+  const table = tableFor(compte,type,year,mois);
   if (!table) throw new Error(`Tableau introuvable pour ${compte} / ${type}`);
   const range = `${mois}!${table.startCol}${table.firstRow}:${table.endCol}${table.lastRow}`;
-  const data = await sheetsGet(range);
+  const data = await sheetsGet(range,year);
   if (!data) return null;
   const rows = data.values || [];
   const rowCount = table.lastRow - table.firstRow + 1;
@@ -1886,6 +1809,7 @@ async function findFirstEmptyTableRow(mois, compte, type) {
 // ============================================================
 
 async function submitDepense() {
+  if(document.getElementById('btn-submit').disabled)return;
 
 const selectedCompte = getChipVal('chips-compte');
 const selectedType = getChipVal('chips-type');
@@ -1907,11 +1831,15 @@ const type = selectedType;
   }
 
   const mois = document.getElementById('input-mois').value;
+  const year = Number(document.getElementById('input-year').value);
+  const edit = editingTransaction;
 
   const errEl=document.getElementById('submit-error');
   if(!montant||isNaN(montant)){errEl.textContent='Montant invalide';errEl.classList.remove('hidden');return;}
   if(!libelle){errEl.textContent='Libellé requis';errEl.classList.remove('hidden');return;}
   errEl.classList.add('hidden');
+  if(!SPREADSHEETS_BY_YEAR[year]||!MONTHS.includes(mois)||!date){errEl.textContent='Sélectionne le mois, l’année et la date';errEl.classList.remove('hidden');return;}
+  if(edit && (edit.year!==year||edit.mois!==mois||edit.compte!==compte||edit.type!==type)){errEl.textContent='Pour déplacer une opération, supprime-la puis ajoute-la dans le bon compte et exercice.';errEl.classList.remove('hidden');return;}
   if(!ZONES[compte]||!ZONES[compte][type]){errEl.textContent=`Combinaison "${compte}" / "${type}" non valide`;errEl.classList.remove('hidden');return;}
   const zone=ZONES[compte][type];
   const [y,m,d]=date.split('-');
@@ -1920,15 +1848,16 @@ const type = selectedType;
   const btn=document.getElementById('btn-submit');
   btn.disabled=true; document.getElementById('btn-submit-label').textContent='Enregistrement...';
   try {
-    const table = TABLES[compte] && TABLES[compte][type];
+    assertWritablePeriod(year,mois,compte);
+    const table = tableFor(compte,type,year,mois);
     if (!table) throw new Error(`Tableau introuvable pour ${compte} / ${type}`);
 
     let targetRow;
 
-if (editingTransaction) {
-  targetRow = editingTransaction.sheetRow;
+if (edit) {
+  targetRow = edit.sheetRow;
 } else {
-  targetRow = await findFirstEmptyTableRow(mois, compte, type);
+  targetRow = await findFirstEmptyTableRow(mois, compte, type,year);
 }
 
 if (!targetRow) {
@@ -1941,7 +1870,7 @@ const endCol = offsetCol(table.startCol, row.length - 1);
 
 const result = await sheetsUpdate(
   `${mois}!${table.startCol}${targetRow}:${endCol}${targetRow}`,
-  [row]
+  [row],year
 );
     if (!result) {
       btn.disabled=false;
@@ -1949,17 +1878,16 @@ const result = await sheetsUpdate(
       return;
     }
     if(navigator.vibrate) navigator.vibrate(50);
-    closeModal();
+    closeModal(true);
 
 showToast(
-  editingTransaction ? '✅ Opération modifiée !' : '✅ Enregistré !'
+  `${edit?'✅ Opération modifiée':'✅ Enregistré'} — ${mois} ${year}`
 );
 
 editingTransaction = null;
 
-sheetData = {};
-
-await loadMonth(mois);
+invalidatePeriod(year,mois);
+if(isViewedPeriod(mois,year))await loadMonth(mois,year);
   } catch(e) {errEl.textContent='Erreur: '+e.message;errEl.classList.remove('hidden');
   } finally {btn.disabled=false;document.getElementById('btn-submit-label').textContent='Enregistrer';}
 }
@@ -2059,8 +1987,13 @@ function showToast(msg,duration=2500){
 }
 
 function openModal(){
-  document.getElementById('input-date').value=new Date().toISOString().split('T')[0];
+  if(navigationBusy)return;
+  const today=new Date();
+  document.getElementById('input-date').value=`${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
+  document.getElementById('input-mois').disabled=false;
+  document.getElementById('input-year').disabled=false;
   document.getElementById('input-mois').value=getViewMonthName();
+  document.getElementById('input-year').value=String(viewYear);
   document.getElementById('modal').classList.add('open');
   document.getElementById('submit-error').classList.add('hidden');
   document.getElementById('input-montant').value='';
@@ -2078,10 +2011,13 @@ if (firstVisible) {
 }
 
 
-function closeModal() {
+function closeModal(force=false) {
+  if(!force&&document.getElementById('btn-submit').disabled)return;
   document.getElementById('modal').classList.remove('open');
 
   editingTransaction = null;
+  document.getElementById('input-mois').disabled=false;
+  document.getElementById('input-year').disabled=false;
 
   const submitLabel = document.getElementById('btn-submit-label');
 
@@ -2150,7 +2086,7 @@ async function clearCacheAndReconnect() {
   try {
     showToast('🧹 Nettoyage du cache...', 2000);
     localStorage.removeItem('gtoken'); localStorage.removeItem('gtoken_expiry');
-    Object.keys(localStorage).forEach(key => { if (key.indexOf('cache_rows_') === 0 || key.indexOf('cache_soldes_') === 0 || key === 'last_alerts') localStorage.removeItem(key); });
+    Object.keys(localStorage).forEach(key => { if (key.indexOf('cache_rows_') === 0 || key.indexOf('cache_soldes_') === 0 || key.indexOf('cache_budgets_') === 0 || key === 'last_alerts') localStorage.removeItem(key); });
     sheetData = {}; accessToken = null;
     if ('caches' in window) { const cacheNames = await caches.keys(); await Promise.all(cacheNames.map(name => caches.delete(name))); }
     if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map(reg => reg.unregister())); }
@@ -2191,10 +2127,10 @@ function setUserMode(mode) {
 
   const mois = getViewMonthName();
 
-  if (sheetData[mois]) {
+  if (viewRows()) {
 
-    renderTransactions(sheetData[mois]);
-    renderStats(sheetData[mois]);
+    renderTransactions(viewRows());
+    renderStats(viewRows());
     renderChart(mois);
     loadSoldes(mois);
 
@@ -2287,6 +2223,8 @@ document.getElementById('btn-reset-profile-passwords').addEventListener('click',
 });
 document.getElementById('btn-month-prev').addEventListener('click',()=>changeMonth(-1));
 document.getElementById('btn-month-next').addEventListener('click',()=>changeMonth(+1));
+for(const id of ['header-year','input-year']) {const sel=document.getElementById(id);sel.innerHTML=AVAILABLE_YEARS.map(y=>`<option value="${y}">${y}</option>`).join('');}
+document.getElementById('header-year').addEventListener('change',e=>changeYear(e.target.value));
 
 // Swipe gauche/droite pour changer de mois
 (function() {
@@ -2376,7 +2314,7 @@ document.querySelectorAll('.compte-tab').forEach(tab => {
     currentCompteFilter = val;
 
     const mois = getViewMonthName();
-    if (sheetData[mois]) renderTransactions(sheetData[mois]);
+    if (viewRows()) renderTransactions(viewRows());
 
   });
 

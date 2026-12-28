@@ -444,3 +444,17 @@ body {
   padding-bottom: max(env(safe-area-inset-bottom), 6px);
   height: calc(66px + max(env(safe-area-inset-bottom), 6px));
 }
+
+/* Sélecteur d'exercice, intégré à la navigation existante. */
+.header-period { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+.header-period .year-select {
+  width:auto; min-width:64px; padding:3px 4px; background:var(--bg);
+  color:var(--text); font-size:14px; font-weight:700; border-radius:8px;
+  appearance:auto; -webkit-appearance:menulist;
+}
+.month-nav-btn:disabled { opacity:.3; cursor:default; }
+@media (max-width:350px) {
+  .header-nav { gap:3px; }
+  .header-period { gap:3px; }
+  .header-period .year-select { min-width:60px; padding:3px 2px; }
+}
